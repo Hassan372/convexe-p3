@@ -16,7 +16,7 @@ import numpy as np
 
 from .model import obs_to_si, main_action, side_action
 from .params import P as PARAMS
-from .lcvx import LanderSOCP, is_lossless
+from .lcvx import LanderSOCP, golden_section, is_lossless
 
 DEFAULT_ID = dict(F=PARAMS.F, F_side=PARAMS.F_side, k_omega_dry=PARAMS.k_omega_dry)
 
@@ -79,12 +79,34 @@ class CascadeController:
 
     def _search(self, s, refine=6):
         """Time-to-go search: coarse grid, then golden section around the best grid point (Question 3)."""
-        # TODO (Question 4): time-to-go search as in solve_min_fuel (Question 3.1): the fuel of self._solve(s, t) (None = infeasible or not certified) on the grid self.tgo_grid, then `refine` golden-section steps around the best grid point; then solve the best plan again with a time-to-go self.tgo_margin times longer (keep the best plan if this fails); return the plan (dict) or None
-        raise NotImplementedError("Question 4")
+        plans = []
+
+        def fuel(tgo):
+            plan = self._solve(s, float(tgo))
+            if plan is None:                       # infeasible or not certified
+                return np.inf
+            plans.append(plan)
+            return plan["sol"].fuel
+
+        grid = self.tgo_grid
+        costs = [fuel(t) for t in grid]
+        if not plans:
+            return None
+        i = int(np.argmin(costs))
+        golden_section(fuel, grid[max(i - 1, 0)], grid[min(i + 1, len(grid) - 1)], tol=0.0, max_iter=refine)
+        best = min(plans, key=lambda p: p["sol"].fuel)
+        longer = self._solve(s, self.tgo_margin * best["tgo"])     # time margin for attitude rotations
+        return best if longer is None else longer
 
     def _replan(self, s):
-        # TODO (Question 4): if there is a previous plan and its remaining time tgo = plan['tgo'] - self.k_since / 50 is above 0.6 s, return the first plan found by self._solve(s, f * tgo, certify=False) for f = 1.0, 1.15, 1.3; otherwise (or if all three fail) return a new search self._search(s)
-        raise NotImplementedError("Question 4")
+        if self.plan is not None:
+            tgo = self.plan["tgo"] - self.k_since / 50
+            if tgo > 0.6:
+                for f in (1.0, 1.15, 1.3):
+                    plan = self._solve(s, f * tgo, certify=False)
+                    if plan is not None:
+                        return plan
+        return self._search(s)
 
     # ------------------------------------------------------------------ main entry
     def act(self, obs, info=None):
@@ -141,8 +163,7 @@ class CascadeController:
     def _track(self, s):
         i, p_ref, v_ref, a = self._reference(s)
         self.log["track_err"].append(float(np.linalg.norm(p_ref - s[:2])))
-        # TODO (Question 4): tracking law a_cmd = u_plan + Kp (r_ref - r) + Kd (v_ref - v), with u_plan = a, the reference (p_ref, v_ref) and the gains self.kp_trk, self.kd_trk
-        raise NotImplementedError("Question 4")
+        a_cmd = a + self.kp_trk * (p_ref - s[:2]) + self.kd_trk * (v_ref - s[2:4])
         theta_ff = None
         if not self.hover_possible and np.linalg.norm(a) < 0.5 * self.a_min(s[6]):
             nxt = [k for k in range(i, self.N) if np.linalg.norm(self.plan["a"][k]) > 1e-3]
