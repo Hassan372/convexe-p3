@@ -19,32 +19,33 @@ from my_lcvx import LanderSOCP, is_lossless
 
 def inflate(poly, rx, ry):
     # grow the polygon by the lander box
-    P = np.asarray(poly, float)
-    corners = np.array([[-rx, -ry], [rx, -ry], [rx, ry], [-rx, ry]])
-    pts = (P[:, None, :] + corners[None, :, :]).reshape(-1, 2)
-    hull = ConvexHull(pts)
-    return pts[hull.vertices]
+    corners = [(-rx, -ry), (rx, -ry), (rx, ry), (-rx, ry)]
+    pts = []
+    for v in poly:
+        for c in corners:
+            pts.append((v[0] + c[0], v[1] + c[1]))
+    pts = np.array(pts)
+    return pts[ConvexHull(pts).vertices]
 
 
 class HazardCascade(CascadeController):
 
     def __init__(self, spec):
         super().__init__(gravity=spec["gravity"], spec=spec)
-        self.spec = spec
 
         # map limits
         c = 0.5 * (spec["pad"][0] + spec["pad"][1])
         lim = ((0.8 - c, 20.0 - 0.8 - c), 400 / 30.0 + 1.0 - (spec["pad"][2] + 0.6))
 
-        # obstacles (rocks, zones, terrain), inflated
+        # inflated obstacles
         self.margin = 0.0
-        raw, self.obs_kinds = obstacle_polygons(spec)
-        self.obstacles = [inflate(P, R_X + self.margin, R_Y + self.margin) for P in raw]
+        polys, _ = obstacle_polygons(spec)
+        self.obstacles = [inflate(P, R_X + self.margin, R_Y + self.margin) for P in polys]
 
-        # shear is in the SOCP, the rest of the wind is constant
-        self.wind_const = float(known_wind(spec["wind"], 0.0))
+        # known wind
+        self.wind = np.full(self.N, float(known_wind(spec["wind"], 0.0)))
 
-        # same SOCP as Q4 but with shear and obstacles
+        # SOCP with shear and obstacles
         self.G = LanderSOCP(self.p, self.N, self.g,
                             mode="fuel",
                             terminal="gate",
@@ -61,52 +62,55 @@ class HazardCascade(CascadeController):
         self.scp_iters = 3
         self.slack_tol = 1e-3
 
-    def _halfspaces(self, pbar):
-        # one half-plane per obstacle and node, tangent at the closest point
+    def _run_socp(self, s, tgo, halfspaces):
+        return self.G.solve(s[:4], tgo, s[6], wind=self.wind, halfspaces=halfspaces,
+                            allow_off=not self.hover_possible)
+
+    def _halfspaces(self, path):
+        # one tangent line per obstacle and node
         out = []
         for poly in self.obstacles:
             H = np.zeros((self.N + 1, 2))
             b = np.zeros(self.N + 1)
             for k in range(self.N + 1):
-                q, _, n = closest_point_convex(poly, pbar[k])
-                H[k], b[k] = n, n @ q
+                q, _, n = closest_point_convex(poly, path[k])
+                H[k] = n
+                b[k] = n @ q
             out.append((H, b))
         return out
 
-    def _free_halfspaces(self):
-        # always satisfied, used to solve without obstacles
+    def _no_obstacles(self):
+        # constraints that are always true
         return [(np.zeros((self.N + 1, 2)), -np.ones(self.N + 1)) for _ in self.obstacles]
 
-    def _initial_guess(self, s, tgo):
-        # old plan if we have one, otherwise solve without obstacles
+    def _first_path(self, s, tgo):
+        # start from the old plan
         if self.plan is not None:
-            P = self.plan
-            t_old = np.arange(self.N + 1) * P["dt"]
+            old = self.plan
+            t_old = np.arange(self.N + 1) * old["dt"]
             t_new = self.k_since / 50 + np.arange(self.N + 1) * tgo / self.N
-            return np.c_[np.interp(t_new, t_old, P["p"][:, 0]), np.interp(t_new, t_old, P["p"][:, 1])]
-        sol = self.G.solve(s[:4], tgo, s[6], wind=self._wind(), halfspaces=self._free_halfspaces(),
-                           allow_off=not self.hover_possible)
+            x = np.interp(t_new, t_old, old["p"][:, 0])
+            y = np.interp(t_new, t_old, old["p"][:, 1])
+            return np.c_[x, y]
+        # or from the plan without obstacles
+        sol = self._run_socp(s, tgo, self._no_obstacles())
         return None if sol is None else sol.p
 
-    def _wind(self):
-        return np.full(self.N, self.wind_const)
-
     def _solve(self, s, tgo, certify=True):
-        # a few SCP iterations
-        pbar = self._initial_guess(s, tgo)
-        if pbar is None:
+        path = self._first_path(s, tgo)
+        if path is None:
             return None
-        sol = None
+
+        # SCP
         for _ in range(self.scp_iters):
-            sol = self.G.solve(s[:4], tgo, s[6], wind=self._wind(), halfspaces=self._halfspaces(pbar),
-                               allow_off=not self.hover_possible)
+            sol = self._run_socp(s, tgo, self._halfspaces(path))
             if sol is None:
                 return None
             if sol.slack <= self.slack_tol:
                 break
-            pbar = sol.p
+            path = sol.p
 
-        # during the search we only keep safe plans
+        # search: keep only safe plans
         if certify and (sol.slack > self.slack_tol or not is_lossless(sol, 1e-3)):
             return None
         return dict(kind="lcvx", tgo=tgo, dt=tgo / self.N, p=sol.p, v=sol.v, a=sol.u, m=np.exp(sol.z),
