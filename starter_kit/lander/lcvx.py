@@ -399,13 +399,13 @@ def solve_min_fuel(prob, x0, m0=None, n_grid=25, tol=0.02, certify=True):
     over CERTIFIED (lossless) solutions only. Returns (best LanderSolution or None, evaluations)."""
     # TODO (Question 3.1): coarse grid of n_grid points on tgo_bounds, then golden_section around the best grid point; with certify=True, a tgo whose solution fails is_lossless counts as infeasible (infinite fuel); return (best solution or None, sorted list of (tgo, fuel))
     
-    # Bornes sur le temps de vol
+    # Bound on time of flight
     t_min, t_max = tgo_bounds(prob.p, x0, m0)
 
-    # Grille initiale
+    # Initial grid
     t_grid = np.linspace(t_min, t_max, n_grid)
 
-    # Stockage des évaluations
+    # Storage of evaluations
     evaluations = []
     solutions = {}
     
@@ -425,11 +425,11 @@ def solve_min_fuel(prob, x0, m0=None, n_grid=25, tol=0.02, certify=True):
         evaluations.append((tgo, fuel))
         return fuel
 
-    # 3. Evaluate all points of the initial grid
+    # Evaluate all points of the initial grid
     for tgo in t_grid:
         evaluate(tgo)
 
-    # 4. Find the best feasible point on the grid
+    # Find the best feasible point on the grid
     feasible = [(t, fuel) for t, fuel in evaluations
                 if np.isfinite(fuel)]
 
@@ -438,24 +438,24 @@ def solve_min_fuel(prob, x0, m0=None, n_grid=25, tol=0.02, certify=True):
 
     best_tgo, best_fuel = min(feasible, key=lambda item: item[1])
 
-    # 5. Define the interval surrounding the best grid point
+    # Define the interval surrounding the best grid point
     idx = np.argmin(np.abs(t_grid - best_tgo))
 
     a = t_grid[max(0, idx - 1)]
     b = t_grid[min(n_grid - 1, idx + 1)]
 
-    # 6. Golden-section search in this smaller interval
+    # Golden-section search in this smaller interval
     if b - a > tol:
         golden_section(evaluate, a, b, tol=tol)
 
-    # 7. Retrieve the best feasible solution among ALL evaluations
+    # Retrieve the best feasible solution among ALL evaluations
     feasible = [(t, fuel) for t, fuel in evaluations
                 if np.isfinite(fuel)]
 
     best_tgo, best_fuel = min(feasible, key=lambda item: item[1])
     best_sol = solutions[best_tgo]
 
-    # 8. Sort evaluations by time of flight
+    # Sort evaluations by time of flight
     evaluations.sort(key=lambda item: item[0])
 
     return best_sol, evaluations
